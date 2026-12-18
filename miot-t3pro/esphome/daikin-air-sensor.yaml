@@ -9,6 +9,8 @@ esphome:
     version: "T3PRO-v19.2-en"
   # ESPHome 也会把此后缀加到自定义 BLE 名称，导致扫描应答的厂商数据被截断。
   name_add_mac_suffix: false
+  includes:
+    - g2_compensation.h
   on_boot:
     # Copy the v19 slider setting before TemplateNumber restores its new preference.
     - priority: 801
@@ -151,6 +153,16 @@ i2c:
     scan: true
 
 # ---------------- 传感器 ----------------
+globals:
+  - id: hdc_raw_temperature
+    type: float
+    restore_value: false
+    initial_value: 'NAN'
+  - id: hdc_raw_temperature_at
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
 sensor:
   # CO2：CM1106（ESPHome 官方组件，UART 9600）
   - platform: cm1106
@@ -164,6 +176,11 @@ sensor:
       device_class: carbon_dioxide
       state_class: measurement
       unit_of_measurement: "ppm"
+      filters:
+        - lambda: |-
+            if (!std::isfinite(x)) return x;
+            const g2_compensation::RawTemperature sample{id(hdc_raw_temperature), id(hdc_raw_temperature_at)};
+            return g2_compensation::co2(x, sample, millis());
       on_value:
         - lambda: |-
             id(miot)->set_co2(x);
@@ -179,6 +196,11 @@ sensor:
       device_class: pm25
       state_class: measurement
       unit_of_measurement: "µg/m³"
+      filters:
+        - lambda: |-
+            if (!std::isfinite(x)) return x;
+            const g2_compensation::RawTemperature sample{id(hdc_raw_temperature), id(hdc_raw_temperature_at)};
+            return g2_compensation::pm25(x, sample, millis());
 
   - platform: sgp30
     i2c_id: th_bus
@@ -207,7 +229,10 @@ sensor:
       name: "${friendly} Temperature Sensor"
       id: temperature
       filters:
-        - lambda: return x - id(temperatureoffset).state;
+        - lambda: |-
+            id(hdc_raw_temperature) = x;
+            id(hdc_raw_temperature_at) = millis();
+            return x - id(temperatureoffset).state;
       on_value:
         - lambda: |-
             id(miot)->set_temperature(x);
@@ -215,9 +240,15 @@ sensor:
       name: "${friendly} Humidity Sensor"
       id: humidity
       filters:
-        - lambda: return x * id(humiditymultiply).state;
-        - clamp:
-            max_value: 100
+        - lambda: |-
+            // The HDC1080 driver publishes temperature first in the same cycle.
+            const g2_compensation::RawTemperature sample{id(hdc_raw_temperature), id(hdc_raw_temperature_at)};
+            if (!sample.fresh(millis(), g2_compensation::CLIMATE_PAIR_MAX_AGE_MS)) return {};
+            const float corrected = g2_compensation::relative_humidity(
+                sample.value, x, sample.value - id(temperatureoffset).state);
+            if (!std::isfinite(corrected)) return {};
+            // Keep persisted settings; the original default (1.4) is now neutral.
+            return std::clamp(corrected * (id(humiditymultiply).state / 1.4f), 0.0f, 100.0f);
       on_value:
         - lambda: |-
             id(miot)->set_humidity(x);
@@ -346,7 +377,7 @@ number:
     min_value: 0
     max_value: 10
     step: 0.1
-    initial_value: 6
+    initial_value: 4.9
     restore_value: true
 
   # 米家广播轮发间隔（秒），每次发送一个属性。
