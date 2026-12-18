@@ -114,7 +114,9 @@ typedef struct miot_auth {
     int  logged_in;                    /* 会话密钥有效 */
     uint8_t session[64];               /* LOGIN 派生 E：Ekey|Dkey|ivTx|ivRx|… */
 
-    /* 内部：REGISTER */
+    /* 内部：REGISTER。新密钥提交前不能覆盖当前广播与登录使用的身份。 */
+    bool pairing_enabled;
+    miot_auth_identity_t pending_id;
     uint8_t pubkey64[64];
     int     key_ready;
     uint8_t shared[32];
@@ -163,6 +165,9 @@ void miot_auth_init(miot_auth_t *a, const miot_auth_port_t *port);
 /** 开机调用：预生成 ECDH 密钥对（ESP32-C3 上要 ~390ms，别放在 a2 处理里做，
  *  否则 device info 迟到、App 以 -51 断开）。失败可在 a2 时自动重试。 */
 void miot_auth_prepare(miot_auth_t *a);
+
+/** 关闭时取消未完成的注册，保留当前绑定与登录会话。 */
+void miot_auth_set_pairing_enabled(miot_auth_t *a, bool enabled);
 
 /** 0x0010 写回调（App 命令：0xA4 MTU / 0xA2 注册 / 0x24 登录） */
 void miot_auth_on_0010(miot_auth_t *a, const uint8_t *d, size_t len);

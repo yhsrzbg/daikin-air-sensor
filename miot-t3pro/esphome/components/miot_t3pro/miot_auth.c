@@ -137,7 +137,7 @@ static void send_device_info(miot_auth_t *a)
 
 void miot_auth_set_did(miot_auth_t *a, const uint8_t *did, size_t len)
 {
-    if (!a || !did || !len) return;
+    if (!a || !a->pairing_enabled || !did || !len) return;
     if (len > sizeof(a->id.did)) len = sizeof(a->id.did);
     memset(a->id.did, 0, sizeof(a->id.did));
     memcpy(a->id.did, did, len);
@@ -186,9 +186,10 @@ static void register_on_app_pubkey(miot_auth_t *a, const uint8_t *pk64)
     /* token = out[0:12]，bind_key = [12:28]，dev_key = [28:44] */
     uint8_t out[64];
     miot_hkdf_sha256(secret, 32, zeros16, 16, "mible-setup-info", 16, out, 64);
-    memcpy(a->id.token, out, 12);
-    memcpy(a->id.bind_key, out + 12, 16);
-    memcpy(a->id.dev_key, out + 28, 16);
+    a->pending_id = a->id;
+    memcpy(a->pending_id.token, out, 12);
+    memcpy(a->pending_id.bind_key, out + 12, 16);
+    memcpy(a->pending_id.dev_key, out + 28, 16);
 
     /* 回设备公钥（64B，去 04 前缀，ag2 分片 pkg=3） */
     ag_parcel(a, 0x03, a->pubkey64, 64);
@@ -206,6 +207,14 @@ static void register_on_app_pubkey(miot_auth_t *a, const uint8_t *pk64)
     a->state = MIOT_AUTH_ST_REG_ENCDATA;
 }
 
+static void register_commit(miot_auth_t *a)
+{
+    if (!a->pairing_enabled || !a->ecdh_ok) return;
+    a->id = a->pending_id;
+    a->bound = 1;
+    if (a->port.save) a->port.save(a->port.user, &a->id);
+}
+
 /* 92B 加密 did：AES-CCM(dev_key, iv=0x10..0x1B, aad="devID", tag4)，
  * 明文 88B = did(20) + cloud_sign(64) + utc(4)。试偏移 0/2/4（App 版本差异）。
  * ★解出并保存 did 才能让 App 重连时认出设备，否则每次连接都当新设备反复绑定 */
@@ -217,16 +226,15 @@ static void register_on_encrypted_did(miot_auth_t *a, const uint8_t *d, size_t l
     for (int off = 0; off <= 4; off += 2) {
         if ((size_t)off + 5 > len) break;
         size_t clen = len - (size_t)off;
-        if (miot_ccm_decrypt(a->id.dev_key, iv12, (const uint8_t *)"devID", 5,
+        if (miot_ccm_decrypt(a->pending_id.dev_key, iv12, (const uint8_t *)"devID", 5,
                              d + off, clen - 4, out) == 0) {
-            memcpy(a->id.did, out, 20);
-            memcpy(a->id.sign, out + 20, 64);
-            memcpy(&a->id.utc, out + 84, 4);
+            memcpy(a->pending_id.did, out, 20);
+            memcpy(a->pending_id.sign, out + 20, 64);
+            memcpy(&a->pending_id.utc, out + 84, 4);
             /* 云端已下发 did = 设备身份有效。★必须当场置 bound：
              * 否则本次上电一直是 bound=0，广播继续发未绑定心跳帧（无属性），
              * App/网关照收不到任何读数，要等重启从 NVS 重新 load 才恢复。 */
-            a->bound = a->ecdh_ok ? 1 : 0;
-            if (a->port.save) a->port.save(a->port.user, &a->id);
+            register_commit(a);
             alog(a, "REGISTER: did stored (utc=%u) bound=%d",
                  (unsigned)a->id.utc, a->bound);
             return;
@@ -267,8 +275,7 @@ static void ra_on_data(miot_auth_t *a, const uint8_t *d, size_t len)
     if (len == 4 && d[0] == 0x13 && d[1] == 0 && d[2] == 0 && d[3] == 0) {
         /* bind result = 成功：提交 token/bind_key。★0x13 不是终点：
          * App 随后还发 92B did + 云证书，保持 CERT 态等回执 */
-        a->bound = a->ecdh_ok ? 1 : 0;
-        if (a->port.save) a->port.save(a->port.user, &a->id);
+        register_commit(a);
         alog(a, "*** STD REGISTER: bind result OK (bound=%d) ***", a->bound);
         a->state = MIOT_AUTH_ST_REG_CERT;
         return;
@@ -472,7 +479,6 @@ static void psk_on_app_pubkey(miot_auth_t *a, const uint8_t *pk64)
     }
     memcpy(a->shared, secret, 32);
     a->has_shared = 1;
-    a->ecdh_ok = 1;
     a->psk_ecdh_ok = 1;
     psk_derive(a, secret);
 
@@ -540,6 +546,7 @@ static void psk_on_bind_result(miot_auth_t *a, const uint8_t *d, size_t len)
 /* PSK 收帧总入口（已在 0x0019 解出业务载荷后调用） */
 static int psk_on_payload(miot_auth_t *a, const uint8_t *d, size_t len)
 {
+    if (!a->pairing_enabled) return 0;  /* 仅允许下方的 LOGIN 分支处理重连 */
     psk_hex(a, "rx", d, len);
 
     if (len == 64) { psk_on_app_pubkey(a, d); return 1; }
@@ -584,6 +591,10 @@ void miot_auth_set_psk_options(miot_auth_t *a, int trace, int sign_variant)
 
 static void dispatch_payload(miot_auth_t *a, uint8_t pkg, const uint8_t *d, size_t len)
 {
+    /* SINGLE 和 ag2 分片在此汇合。关闭配对时只处理已有身份的登录。 */
+    if (!a->pairing_enabled && (!a->bound ||
+        (a->state != MIOT_AUTH_ST_LOGIN_AWAIT_RAND && a->state != MIOT_AUTH_ST_LOGIN_SENT_CONF)))
+        return;
     /* ---- legacy PSK 优先（它和标准认证用同一批操作码，必须先分流） ---- */
     if (a->mode == MIOT_AUTH_MODE_PSK) {
         /* 重连：等的是 App 公钥，不是 appRandom */
@@ -761,10 +772,19 @@ void miot_auth_on_0010(miot_auth_t *a, const uint8_t *d, size_t len)
         return;
     }
     if (len == 4 && d[0] == MIOT_AUTH_CMD_LOGIN && d[1] == 0 && d[2] == 0 && d[3] == 0) {
+        if (!a->pairing_enabled && !a->bound) {
+            result_code(a, MIOT_AUTH_R_LOGIN_FAIL);
+            return;
+        }
         login_start(a);
         return;
     }
     if (len == 4 && (d[0] & 0x7F) == 0x22 && d[1] == 0 && d[2] == 0 && d[3] == 0) {
+        if (!a->pairing_enabled) {
+            result_code(a, MIOT_AUTH_R_REG_FAIL);
+            return;
+        }
+        a->ecdh_ok = 0;
         /* 0xA2 = CMD_REGISTER(0x22|0x80)。★无论本地是否已绑定都走注册流程：
          * App 写 a2 后一定等 device info，把它当 login 只会 16s 超时报 -55 */
         alog(a, "CMD_REGISTER(0x%02X) -> register flow", d[0]);
@@ -776,8 +796,8 @@ void miot_auth_on_0010(miot_auth_t *a, const uint8_t *d, size_t len)
     if (len == 4 && d[0] == 0x13 && d[1] == 0 && d[2] == 0 && d[3] == 0) {
         /* bind result 成功。★真机 App 把它发在 0x0010 上（不是 0x0019），
          * 只认 0x0019 会让这一步被静默丢弃，bound 永远不置位 */
-        a->bound = a->ecdh_ok ? 1 : 0;
-        if (a->port.save) a->port.save(a->port.user, &a->id);
+        if (!a->pairing_enabled || !a->ecdh_ok) return;
+        register_commit(a);
         alog(a, "*** STD REGISTER(0x0010): bind result OK (bound=%d) ***", a->bound);
         a->state = MIOT_AUTH_ST_REG_CERT;
         return;
@@ -841,6 +861,7 @@ void miot_auth_init(miot_auth_t *a, const miot_auth_port_t *port)
 {
     memset(a, 0, sizeof(*a));
     a->port = *port;
+    a->pairing_enabled = true;
     a->mode = MIOT_AUTH_MODE_AUTO;          /* 两种链都会说，由 App 的帧决定走哪条 */
     a->psk_state = MIOT_PSK_IDLE;
     a->psk_sign_variant = MIOT_PSK_SIGN_DEV_APP_RAND;
@@ -849,8 +870,36 @@ void miot_auth_init(miot_auth_t *a, const miot_auth_port_t *port)
     }
 }
 
+static void discard_registration(miot_auth_t *a)
+{
+    a->ecdh_ok = 0;
+    memset(&a->pending_id, 0, sizeof(a->pending_id));
+    a->reg_resend_at_ms = 0;
+    a->reg_resend_tries = 0;
+}
+
+void miot_auth_set_pairing_enabled(miot_auth_t *a, bool enabled)
+{
+    a->pairing_enabled = enabled;
+    if (enabled) return;
+
+    discard_registration(a);
+    /* Do not reset the session, login timer or partial login packets. */
+    if (a->bound && (a->state == MIOT_AUTH_ST_LOGIN_AWAIT_RAND ||
+                     a->state == MIOT_AUTH_ST_LOGIN_SENT_CONF)) return;
+    a->state = MIOT_AUTH_ST_IDLE;
+    a->ag_expect = a->ag_got = 0;
+    a->ag_len = 0;
+    if (a->psk_state != MIOT_PSK_DONE) {
+        a->psk_state = MIOT_PSK_IDLE;
+        a->psk_start_len = 0;
+        a->psk_ecdh_ok = 0;
+    }
+}
+
 void miot_auth_on_disconnect(miot_auth_t *a)
 {
+    discard_registration(a);
     a->logged_in = 0;
     a->state = MIOT_AUTH_ST_IDLE;
     a->conf_pending = 0;

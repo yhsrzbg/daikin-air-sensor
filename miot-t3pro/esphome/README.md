@@ -2,6 +2,16 @@
 
 适用于未加装甲醛模块的 BRY88AB151K。ESPHome 提供温湿度、CO₂、PM2.5 和 TVOC，米家通过蓝牙将设备识别为米家智能温湿度计 3 Pro。固件会根据 I²C 数据帧自动识别 PM2005 或 PM2105。
 
+## 自编译版的米家配对开关
+
+设备网页表格最后一行 **Mi Home – Allow Pairing** 默认开启，设置由 ESPHome 保存，重启后恢复。切换后请给设备留出约一分钟写入闪存。
+
+- 关闭时拒绝新的米家注册，保留原有绑定、登录和读数。未绑定时暂停米家配对广播，BLE 仍然运行。网页 **Mi Home Re-pair** 和机身长按 7 秒的解绑操作均不生效。
+- 重新开启允许配对，不会自动清除已有绑定。确实需要解绑时再按 **Mi Home Re-pair**。
+- 通过 Home Assistant 也可操作此配置开关。它只控制米家配对，不能限制访问设备网页或 API。
+
+以下 v19.2 下载链接指向原有预编译镜像。要使用新开关，请编译本目录的配置。
+
 ## 无线安装
 
 [下载 v19.2 OTA 固件](../../firmware/ota/daikin-air-t3pro-v19.2-en.ota.bin) · [下载 v19.2 Factory 合并镜像（串口直刷 0x0）](../../firmware/daikin-air-t3pro-v19.2-en.factory.bin)。

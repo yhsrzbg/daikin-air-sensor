@@ -38,6 +38,7 @@ class MiotT3Pro : public Component {
   void set_temperature(float v);
   void set_humidity(float v);
   void set_co2(float v);
+  void set_pairing_enabled(bool enabled);
   void unbind_live();
 
  protected:
@@ -82,6 +83,7 @@ class MiotT3Pro : public Component {
   esp32_ble_server::BLECharacteristic *c1a_{nullptr};
   esp32_ble_server::BLECharacteristic *c1b_{nullptr};
 
+  bool pairing_enabled_{true};
   bool connected_{false};
   uint16_t conn_id_{0xFFFF};
   uint16_t att_mtu_{23};

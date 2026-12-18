@@ -64,6 +64,7 @@ void MiotT3Pro::setup() {
 
   miot_port_esp32_crypto_init();
   miot_auth_init(&this->auth_, &this->auth_port_);
+  miot_auth_set_pairing_enabled(&this->auth_, this->pairing_enabled_);
   this->auth_.id.pid = MIOT_PID;
   memcpy(this->auth_.id.mac, this->mac_air_, 6);
   uint32_t t0 = millis();
@@ -115,6 +116,10 @@ int MiotT3Pro::build_frame_(uint8_t slot) {
   memcpy(cfg.mac_air, this->mac_air_, 6);
 
   if (this->auth_.bound == 0) {
+    if (!this->pairing_enabled_) {
+      this->frame_len_ = 0;
+      return 0;
+    }
     int fl = miot_beacon_frame_hello(&cfg, this->hello_fcnt_++, 2, this->frame_, sizeof(this->frame_));
     if (fl < 0) {
       ESP_LOGE(TAG, "Could not build the discovery frame, rc=%d", fl);
@@ -191,7 +196,15 @@ int MiotT3Pro::pick_adv_slot_(uint32_t now) {
 }
 
 void MiotT3Pro::apply_adv_() {
-  if (this->frame_len_ == 0 || esp32_ble::global_ble == nullptr)
+  if (esp32_ble::global_ble == nullptr)
+    return;
+  if (!this->auth_.bound && !this->pairing_enabled_) {
+    // Remove the unbound MiBeacon and scan response, leaving BLE running.
+    esp32_ble::global_ble->advertising_set_service_data_and_name({}, false);
+    esp32_ble::global_ble->advertising_set_manufacturer_data({});
+    return;
+  }
+  if (this->frame_len_ == 0)
     return;
 
   std::vector<uint8_t> sd;
@@ -278,7 +291,7 @@ void MiotT3Pro::loop() {
 
   if (!this->connected_ && this->auth_.bound == 0) {
     // 未绑定：只更新供 App 发现的 hello 帧。
-    if (now - this->last_adv_ms_ >= 15000) {
+    if (this->pairing_enabled_ && now - this->last_adv_ms_ >= 15000) {
       this->last_adv_ms_ = now;
       if (this->build_frame_(0) >= 0)
         this->apply_adv_();
@@ -503,7 +516,24 @@ void MiotT3Pro::set_co2(float v) {
 // ---------------------------------------------------------------------------
 // 重新配对 / 持久化
 // ---------------------------------------------------------------------------
+void MiotT3Pro::set_pairing_enabled(bool enabled) {
+  // Template switches restore before AFTER_BLUETOOTH. Apply that value in setup().
+  this->pairing_enabled_ = enabled;
+  if (!this->is_ready() || this->auth_.pairing_enabled == enabled)
+    return;
+  miot_auth_set_pairing_enabled(&this->auth_, enabled);
+  if (!this->auth_.bound) {
+    this->build_frame_(0);
+    this->apply_adv_();
+    this->last_adv_ms_ = millis();
+  }
+}
+
 void MiotT3Pro::unbind_live() {
+  if (!this->pairing_enabled_) {
+    ESP_LOGW(TAG, "Re-pair ignored while Mi Home pairing is disabled");
+    return;
+  }
   ESP_LOGW(TAG, "Re-pair requested, clearing binding and resuming discovery");
   nvs_handle_t h;
   esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);

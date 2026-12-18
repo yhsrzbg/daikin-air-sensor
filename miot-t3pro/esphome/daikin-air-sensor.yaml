@@ -265,6 +265,19 @@ switch:
     id: indicator
     optimistic: true
 
+  # The embedded v2 table sorts by name. The dash sorts after "Re-pair".
+  - platform: template
+    name: "Mi Home – Allow Pairing"
+    id: miot_pairing
+    entity_category: config
+    icon: mdi:bluetooth-settings
+    restore_mode: RESTORE_DEFAULT_ON
+    optimistic: true
+    turn_on_action:
+      - lambda: id(miot)->set_pairing_enabled(true);
+    turn_off_action:
+      - lambda: id(miot)->set_pairing_enabled(false);
+
   - platform: gpio
     pin: 4
     id: co2led
